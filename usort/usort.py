@@ -1,0 +1,312 @@
+"""Stable, locale-aware sorting of a pandas DataFrame (port of Stata usort).
+
+Rules shared by all ports (Stata, Python, R, Julia, MATLAB/Octave):
+
+* the sort is stable: tied rows keep their original order;
+* numbers are compared as numbers, strings by the collation rules of a
+  locale (ICU through PyICU when installed, otherwise an approximation of
+  the root collation: accents and case are compared after the letters);
+* missing values (None, NaN, NaT, pd.NA and the empty string "") come last,
+  or first with ``mfirst=True``; ``ignorem=True`` sorts them as ordinary
+  values (strings first, numbers last);
+* ``first`` and ``last`` list words whose rows come first (in the order of
+  the words) or last (the first word very last); a word matches the text of
+  a value exactly, as a substring (``pos``/``rpos``) or as a regular
+  expression (``regex``); numbers are matched as text in ``fmt`` and as
+  numbers, categories by their labels;
+* a descending key (``-name``) reverses the whole order of that key,
+  missing values and words included;
+* ``subset`` sorts only the selected rows, among their own positions; the
+  other rows do not move; ``by`` sorts within groups.
+"""
+
+import re
+import shlex
+import unicodedata
+from fnmatch import fnmatchcase
+
+import numpy as np
+import pandas as pd
+
+try:                                    # optional: ICU collation
+    import icu
+except ImportError:                     # pragma: no cover
+    icu = None
+
+__all__ = ["usort", "usort_index", "UsortError", "HAS_ICU"]
+
+HAS_ICU = icu is not None
+
+_MODES = {"exact": "exact", "pos": "pos", "rpos": "rpos", "regex": "regex",
+          "strpos": "pos", "ustrpos": "pos", "strrpos": "rpos",
+          "ustrrpos": "rpos", "regexm": "regex", "ustrregexm": "regex"}
+
+
+class UsortError(ValueError):
+    """Invalid arguments of usort (the data are never changed)."""
+
+
+def _approx_key(s):
+    """Root-collation approximation: letters, then accents, then case."""
+    nfd = unicodedata.normalize("NFD", s)
+    base = "".join(c for c in nfd if not unicodedata.combining(c))
+    return (base.casefold(), nfd.casefold(), s.swapcase())
+
+
+def _collator(locale, opts):
+    if icu is None:
+        if locale is not None or any(v is not None for v in opts.values()):
+            raise UsortError("locale and collation options need PyICU "
+                             "(pip install PyICU), or pass collate=")
+        return None
+    c = icu.Collator.createInstance(icu.Locale(locale or "en_US"))
+    A, V = icu.UCollAttribute, icu.UCollAttributeValue
+    strength = {1: V.PRIMARY, 2: V.SECONDARY, 3: V.TERTIARY,
+                4: V.QUATERNARY, 5: V.IDENTICAL}
+    if opts["strength"] is not None:
+        c.setAttribute(A.STRENGTH, strength[opts["strength"]])
+    if opts["case_first"] is not None:
+        c.setAttribute(A.CASE_FIRST, {"off": V.OFF, "upper": V.UPPER_FIRST,
+                                      "lower": V.LOWER_FIRST}
+                       [opts["case_first"]])
+    for name, attr in (("case_level", A.CASE_LEVEL),
+                       ("normalization", A.NORMALIZATION_MODE),
+                       ("numeric", A.NUMERIC_COLLATION),
+                       ("french", A.FRENCH_COLLATION)):
+        if opts[name] is not None:
+            c.setAttribute(attr, V.ON if opts[name] else V.OFF)
+    if opts["alternate_shifted"] is not None:
+        c.setAttribute(A.ALTERNATE_HANDLING, V.SHIFTED
+                       if opts["alternate_shifted"] else V.NON_IGNORABLE)
+    return c
+
+
+def _check_opts(opts):
+    if opts["strength"] not in (None, 1, 2, 3, 4, 5):
+        raise UsortError("strength must be 1 to 5")
+    if opts["case_first"] not in (None, "off", "upper", "lower"):
+        raise UsortError("case_first must be 'off', 'upper' or 'lower'")
+
+
+def _parse_keys(keys, columns, by):
+    tokens = keys.split() if isinstance(keys, str) else list(keys)
+    out, seen = [], set(by)
+    for tok in tokens:
+        tok = str(tok)
+        m = re.fullmatch(r"([+-]?)(\S.*)", tok.strip())
+        if not m or m.group(2)[0] in "+-":
+            raise UsortError(f"a sign must be attached to a name: {tok!r}")
+        sign, name = m.groups()
+        if any(ch in name for ch in "*?["):
+            names = [c for c in columns if fnmatchcase(str(c), name)]
+        else:
+            names = [c for c in columns if str(c) == name]
+        if not names:
+            raise UsortError(f"variable {name} not found")
+        for c in names:
+            if c not in seen:
+                seen.add(c)
+                out.append((c, sign == "-"))
+    return out
+
+
+def _parse_words(spec, mode, option):
+    if spec is None:
+        return [], "exact"
+    if isinstance(spec, str):
+        m = re.fullmatch(r"(.*?),\s*([A-Za-z]+)\s*", spec, re.S)
+        if m and m.group(2).lower() in _MODES:
+            spec, mode = m.group(1), m.group(2)
+        words = shlex.split(spec)
+    else:
+        words = [str(w) for w in spec]
+    mode = _MODES.get(str(mode).lower())
+    if mode is None:
+        raise UsortError(f"{option}: mode must be exact, pos, rpos or regex")
+    if mode == "regex":
+        for w in words:
+            try:
+                re.compile(w)
+            except re.error as e:
+                raise UsortError(f"{option}: invalid regular expression "
+                                 f"{w!r} ({e})") from None
+    return words, mode
+
+
+def _column(s, fmt, collator, collate):
+    """Value key k, missing mask, text for matching, numbers (or None)."""
+    n = len(s)
+    if isinstance(s.dtype, pd.CategoricalDtype):
+        codes = s.cat.codes.to_numpy()
+        miss = codes < 0
+        labels = np.array([str(c) for c in s.cat.categories], dtype=object)
+        text = np.where(miss, None, labels[np.where(miss, 0, codes)])
+        return codes.astype(float), miss, text, None, False
+    if pd.api.types.is_bool_dtype(s) or pd.api.types.is_numeric_dtype(s):
+        x = pd.to_numeric(s, errors="coerce").to_numpy(dtype=float,
+                                                       na_value=np.nan)
+        miss = np.isnan(x)
+        text = np.array([None if m else fmt % v for v, m in zip(x, miss)],
+                        dtype=object)
+        return np.where(miss, 0.0, x), miss, text, x, False
+    if pd.api.types.is_datetime64_any_dtype(s) or \
+            pd.api.types.is_timedelta64_dtype(s):
+        miss = s.isna().to_numpy()
+        x = s.to_numpy().view("int64").astype(float)
+        text = np.array([None if m else str(v) for v, m in zip(s, miss)],
+                        dtype=object)
+        return np.where(miss, 0.0, x), miss, text, None, False
+    v = s.to_numpy(dtype=object)
+    miss = np.array([x is None or x is pd.NA or x is pd.NaT or x == "" or
+                     (isinstance(x, float) and np.isnan(x)) for x in v],
+                    dtype=bool)
+    text = np.array([None if m else str(x) for x, m in zip(v, miss)],
+                    dtype=object)
+    uniq = sorted({t for t in text if t is not None})
+    if collate is not None:
+        keyf = collate
+    elif collator is not None:
+        keyf = collator.getSortKey
+    else:
+        keyf = _approx_key
+    rank, prev, r = {}, object(), 0
+    for u, ku in sorted(((u, keyf(u)) for u in uniq), key=lambda p: p[1]):
+        if ku != prev:
+            r, prev = r + 1, ku
+        rank[u] = r
+    k = np.array([0.0 if t is None else rank[t] for t in text], dtype=float)
+    return k, miss, text, None, True
+
+
+def _match(text, nums, words, mode, ignorecase):
+    """Index (1, 2, ...) of the first matching word, 0 if none."""
+    out = np.zeros(len(text), dtype=int)
+    ser = pd.Series(text, dtype=object)
+    low = ser.str.lower() if ignorecase else ser
+    for j, w in enumerate(words, 1):
+        if mode == "exact":
+            hit = (low == (w.lower() if ignorecase else w)).to_numpy()
+            if nums is not None:
+                try:
+                    hit = hit | (nums == float(w))
+                except ValueError:
+                    pass
+        elif mode == "regex":
+            hit = ser.str.contains(w, regex=True, na=False,
+                                   flags=re.I if ignorecase else 0)
+            hit = hit.to_numpy(dtype=bool)
+        else:
+            hit = ser.str.contains(w, regex=False, na=False,
+                                   case=not ignorecase).to_numpy(dtype=bool)
+        hit = np.asarray(hit, dtype=bool) & ser.notna().to_numpy()
+        out[(out == 0) & hit] = j
+    return out
+
+
+def usort_index(df, keys, *, by=None, subset=None, first=None, last=None,
+                first_mode="exact", last_mode="exact", ignorecase=False,
+                mfirst=False, mlast=False, ignorem=False, locale=None,
+                strength=None, case_first=None, case_level=None,
+                normalization=None, numeric=None, alternate_shifted=None,
+                french=None, fmt="%.15g", collate=None):
+    """Positions p such that ``df.iloc[p]`` is sorted (see :func:`usort`)."""
+    if not isinstance(df, pd.DataFrame):
+        raise UsortError("df must be a pandas DataFrame")
+    if mfirst and mlast:
+        raise UsortError("mfirst and mlast may not be combined")
+    by = [] if by is None else ([by] if isinstance(by, str) else list(by))
+    for b in by:
+        if b not in df.columns:
+            raise UsortError(f"variable {b} not found")
+    opts = dict(strength=strength, case_first=case_first,
+                case_level=case_level, normalization=normalization,
+                numeric=numeric, alternate_shifted=alternate_shifted,
+                french=french)
+    _check_opts(opts)
+    try:
+        fmt % 1.5
+    except (TypeError, ValueError):
+        raise UsortError(f"invalid format {fmt!r}") from None
+    spec = _parse_keys(keys, list(df.columns), by)
+    fw, fm = _parse_words(first, first_mode, "first")
+    lw, lm = _parse_words(last, last_mode, "last")
+    collator = _collator(locale, opts) if collate is None else None
+    n = len(df)
+    if subset is None:
+        idx = np.arange(n)
+    else:
+        sel = np.zeros(n, dtype=bool)
+        if isinstance(subset, slice):
+            sel[subset] = True
+        else:
+            a = np.asarray(subset)
+            if a.dtype == bool:
+                if len(a) != n:
+                    raise UsortError("subset must have one value per row")
+                sel = a.copy()
+            else:
+                sel[a.astype(int)] = True
+        idx = np.flatnonzero(sel)
+    if len(idx) < 2:
+        return np.arange(n)
+    cols = []                                       # primary key first
+    for name, desc in [(b, False) for b in by] + spec:
+        k, miss, text, nums, is_str = _column(
+            df[name].iloc[idx].reset_index(drop=True), fmt, collator,
+            collate)
+        c = np.full(len(idx), 4.0)
+        if mfirst and not ignorem:
+            c[miss] = 0.0
+        elif ignorem:
+            c[miss] = 3.0 if is_str else 5.0
+        else:
+            c[miss] = 8.0
+        r = np.zeros(len(idx))
+        if name not in by and (fw or lw):
+            m1 = _match(text, nums, fw, fm, ignorecase) if fw else 0 * r
+            m2 = _match(text, nums, lw, lm, ignorecase) if lw else 0 * r
+            m2 = np.where(m1 > 0, 0, m2)
+            c[m1 > 0], r[m1 > 0] = 2.0, m1[m1 > 0]
+            c[m2 > 0], r[m2 > 0] = 6.0, len(lw) - m2[m2 > 0] + 1
+        if desc:
+            c, r, k = -c, -r, -k
+        cols += [c, r, k]
+    order = np.lexsort([np.arange(len(idx))] + cols[::-1])
+    p = np.arange(n)
+    p[idx] = idx[order]
+    return p
+
+
+def usort(df, keys, **options):
+    """Sort a DataFrame like Stata's usort; returns a sorted copy.
+
+    Parameters
+    ----------
+    df : pandas.DataFrame
+    keys : str or list of str
+        Column names, each with an optional attached ``+`` (ascending,
+        default) or ``-`` (descending), e.g. ``"-mpg price"``; ``*`` and
+        ``?`` wildcards are expanded; duplicates and ``by`` columns are
+        skipped.
+    by : str or list of str, optional
+        Group columns, sorted ascending before the keys.
+    subset : boolean mask, slice or integer positions, optional
+        Only these rows are sorted, among their own positions.
+    first, last : str or list of str, optional
+        Words whose rows come first or last; a string may end in
+        ``", pos"``, ``", rpos"`` or ``", regex"`` as in Stata.
+    first_mode, last_mode : {"exact", "pos", "rpos", "regex"}
+    ignorecase : bool
+        Match the words regardless of case.
+    mfirst, mlast, ignorem : bool
+        Missing values first, last (default) or as ordinary values.
+    locale : str, optional
+        ICU locale such as ``"cs_CZ"`` (needs PyICU).
+    strength, case_first, case_level, normalization, numeric,
+    alternate_shifted, french : ICU collator settings (need PyICU).
+    fmt : str
+        printf format of numbers matched as text, default ``"%.15g"``.
+    collate : callable, optional
+        A sort-key function for strings, used instead of ICU.
+    """
+    return df.iloc[usort_index(df, keys, **options)]
