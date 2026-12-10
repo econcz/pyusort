@@ -192,9 +192,9 @@ def _match(text, nums, words, mode, ignorecase):
                 except ValueError:
                     pass
         elif mode == "regex":
-            hit = ser.str.contains(w, regex=True, na=False,
-                                   flags=re.I if ignorecase else 0)
-            hit = hit.to_numpy(dtype=bool)
+            rx = re.compile(w, re.I if ignorecase else 0)
+            hit = np.array([isinstance(v, str) and rx.search(v) is not None
+                            for v in text], dtype=bool)
         else:
             hit = ser.str.contains(w, regex=False, na=False,
                                    case=not ignorecase).to_numpy(dtype=bool)
@@ -232,10 +232,9 @@ def usort_index(df, keys, *, by=None, subset=None, first=None, last=None,
     lw, lm = _parse_words(last, last_mode, "last")
     collator = _collator(locale, opts) if collate is None else None
     n = len(df)
-    if subset is None:
-        idx = np.arange(n)
-    else:
-        sel = np.zeros(n, dtype=bool)
+    sel = np.ones(n, dtype=bool)
+    if subset is not None:
+        sel[:] = False
         if isinstance(subset, slice):
             sel[subset] = True
         else:
@@ -246,13 +245,29 @@ def usort_index(df, keys, *, by=None, subset=None, first=None, last=None,
                 sel = a.copy()
             else:
                 sel[a.astype(int)] = True
-        idx = np.flatnonzero(sel)
+
+    def bykeys(rows):                       # as Stata's sort: "" first,
+        cols = []                           # numeric missing last
+        for name in by:
+            k, miss, _, _, is_str = _column(
+                df[name].iloc[rows].reset_index(drop=True), fmt, collator,
+                collate)
+            c = np.full(len(rows), 4.0)
+            c[miss] = 3.0 if is_str else 5.0
+            cols += [c, k]
+        return cols
+
+    base = np.arange(n)                     # all rows sorted by `by`
+    if by and n > 1:
+        base = np.lexsort([base] + bykeys(base)[::-1])
+    idx = np.flatnonzero(sel[base])         # selected, in that order
     if len(idx) < 2:
-        return np.arange(n)
-    cols = []                                       # primary key first
-    for name, desc in [(b, False) for b in by] + spec:
+        return base
+    rows = base[idx]
+    cols = bykeys(rows)                     # primary key first
+    for name, desc in spec:
         k, miss, text, nums, is_str = _column(
-            df[name].iloc[idx].reset_index(drop=True), fmt, collator,
+            df[name].iloc[rows].reset_index(drop=True), fmt, collator,
             collate)
         c = np.full(len(idx), 4.0)
         if mfirst and not ignorem:
@@ -262,7 +277,7 @@ def usort_index(df, keys, *, by=None, subset=None, first=None, last=None,
         else:
             c[miss] = 8.0
         r = np.zeros(len(idx))
-        if name not in by and (fw or lw):
+        if fw or lw:
             m1 = _match(text, nums, fw, fm, ignorecase) if fw else 0 * r
             m2 = _match(text, nums, lw, lm, ignorecase) if lw else 0 * r
             m2 = np.where(m1 > 0, 0, m2)
@@ -272,8 +287,8 @@ def usort_index(df, keys, *, by=None, subset=None, first=None, last=None,
             c, r, k = -c, -r, -k
         cols += [c, r, k]
     order = np.lexsort([np.arange(len(idx))] + cols[::-1])
-    p = np.arange(n)
-    p[idx] = idx[order]
+    p = base.copy()
+    p[idx] = rows[order]
     return p
 
 
