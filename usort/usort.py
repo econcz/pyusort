@@ -13,7 +13,8 @@ Rules shared by all ports (Stata, Python, R, Julia, MATLAB/Octave):
   the words) or last (the first word very last); a word matches the text of
   a value exactly, as a substring (``pos``/``rpos``) or as a regular
   expression (``regex``); numbers are matched as text in ``fmt`` and as
-  numbers, categories by their labels;
+  numbers, categories by their labels; missing values read ``"."``
+  unless ``ignorem=True``;
 * a descending key (``-name``) reverses the whole order of that key,
   missing values and words included;
 * ``subset`` sorts only the selected rows, among their own positions; the
@@ -21,7 +22,6 @@ Rules shared by all ports (Stata, Python, R, Julia, MATLAB/Octave):
 """
 
 import re
-import shlex
 import unicodedata
 from fnmatch import fnmatchcase
 
@@ -117,7 +117,8 @@ def _parse_words(spec, mode, option):
         m = re.fullmatch(r"(.*?),\s*([A-Za-z]+)\s*", spec, re.S)
         if m and m.group(2).lower() in _MODES:
             spec, mode = m.group(1), m.group(2)
-        words = shlex.split(spec)
+        words = [a if b == "" else b         # blanks and double quotes
+                 for a, b in re.findall(r'"([^"]*)"|(\S+)', spec)]
     else:
         words = [str(w) for w in spec]
     mode = _MODES.get(str(mode).lower())
@@ -133,7 +134,7 @@ def _parse_words(spec, mode, option):
     return words, mode
 
 
-def _column(s, fmt, collator, collate):
+def _column(s, fmt, collator, collate, need_text=True):
     """Value key k, missing mask, text for matching, numbers (or None)."""
     n = len(s)
     if isinstance(s.dtype, pd.CategoricalDtype):
@@ -147,8 +148,8 @@ def _column(s, fmt, collator, collate):
                                                        na_value=np.nan)
         miss = np.isnan(x)
         text = np.array([None if m else fmt % v for v, m in zip(x, miss)],
-                        dtype=object)
-        return np.where(miss, 0.0, x), miss, text, x, False
+                        dtype=object) if need_text else None
+        return np.where(miss, np.inf, x), miss, text, x, False  # . largest
     if pd.api.types.is_datetime64_any_dtype(s) or \
             pd.api.types.is_timedelta64_dtype(s):
         miss = s.isna().to_numpy()
@@ -238,20 +239,28 @@ def usort_index(df, keys, *, by=None, subset=None, first=None, last=None,
         if isinstance(subset, slice):
             sel[subset] = True
         else:
-            a = np.asarray(subset)
-            if a.dtype == bool:
-                if len(a) != n:
+            a = pd.Series(subset).to_numpy(dtype=object)
+            if len(a) and all(isinstance(v, (bool, np.bool_)) or
+                              v is None or v is pd.NA or
+                              (isinstance(v, float) and np.isnan(v))
+                              for v in a) and any(
+                    isinstance(v, (bool, np.bool_)) for v in a):
+                if len(a) != n:             # a mask: missing = not selected
                     raise UsortError("subset must have one value per row")
-                sel = a.copy()
-            else:
-                sel[a.astype(int)] = True
+                sel = np.array([isinstance(v, (bool, np.bool_))
+                                and bool(v) for v in a])
+            else:                           # positions; others are ignored
+                pos = [int(v) for v in a if v is not None and v is not pd.NA
+                       and not (isinstance(v, float) and np.isnan(v))]
+                pos = [v + n if v < 0 else v for v in pos]
+                sel[[v for v in pos if 0 <= v < n]] = True
 
     def bykeys(rows):                       # as Stata's sort: "" first,
-        cols = []                           # numeric missing last
-        for name in by:
+        cols = []                           # numeric missing last, text
+        for name in by:                     # in code-point (byte) order
             k, miss, _, _, is_str = _column(
-                df[name].iloc[rows].reset_index(drop=True), fmt, collator,
-                collate)
+                df[name].iloc[rows].reset_index(drop=True), fmt, None,
+                str, need_text=False)
             c = np.full(len(rows), 4.0)
             c[miss] = 3.0 if is_str else 5.0
             cols += [c, k]
@@ -268,7 +277,7 @@ def usort_index(df, keys, *, by=None, subset=None, first=None, last=None,
     for name, desc in spec:
         k, miss, text, nums, is_str = _column(
             df[name].iloc[rows].reset_index(drop=True), fmt, collator,
-            collate)
+            collate, need_text=bool(fw or lw))
         c = np.full(len(idx), 4.0)
         if mfirst and not ignorem:
             c[miss] = 0.0
@@ -278,6 +287,8 @@ def usort_index(df, keys, *, by=None, subset=None, first=None, last=None,
             c[miss] = 8.0
         r = np.zeros(len(idx))
         if fw or lw:
+            if not ignorem:                 # as Stata: missing reads "."
+                text = np.where(miss, ".", text)
             m1 = _match(text, nums, fw, fm, ignorecase) if fw else 0 * r
             m2 = _match(text, nums, lw, lm, ignorecase) if lw else 0 * r
             m2 = np.where(m1 > 0, 0, m2)
