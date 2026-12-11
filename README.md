@@ -38,6 +38,7 @@ The command is described in the help file of Stata's `usort` (Bolotov,
 - [Limitations](#limitations)
 - [Speed](#speed)
 - [Python-Specific Differences](#python-specific-differences)
+- [Other Versions](#other-versions)
 - [Citing](#citing)
 - [Acknowledgements](#acknowledgements)
 - [Bibliography](#bibliography)
@@ -486,6 +487,15 @@ approximation).
 - `fmt=` defaults to `"%.15g"` (Stata: `%21.0g`), so `0.5` reads `0.5`
   rather than `.5`.
 - Datetime and timedelta columns are compared as numbers.
+
+## Other Versions
+
+The same command, with the same rules and the same examples, exists for:
+
+- **Stata**: [usort](https://github.com/econcz/stata-usort) 2.0.0 (SSC: `ssc install usort`);
+- **R**: [rusort](https://github.com/econcz/rusort) (data frames, ICU through stringi);
+- **Julia**: [USort.jl](https://github.com/econcz/USort.jl) (NamedTuples, Dicts and DataFrames);
+- **MATLAB and GNU Octave**: [musort](https://github.com/econcz/musort) (tables and structures).
 
 ## Citing
 

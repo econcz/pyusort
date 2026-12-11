@@ -19,6 +19,9 @@ Rules shared by all ports (Stata, Python, R, Julia, MATLAB/Octave):
   missing values and words included;
 * ``subset`` sorts only the selected rows, among their own positions; the
   other rows do not move; ``by`` sorts within groups.
+
+The same command exists for Stata (usort), R (rusort), Julia (USort.jl)
+and MATLAB/GNU Octave (musort); see https://github.com/econcz/pyusort.
 """
 
 import re
