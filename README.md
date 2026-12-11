@@ -414,8 +414,15 @@ usort_index(df, keys, *, by=None, subset=None, first=None, last=None,
 **Returns**
 
 `usort()` returns a new DataFrame; `usort_index()` returns a numpy array of
-integer positions. `usort.HAS_ICU` tells whether PyICU was found, and
-`usort.__version__` gives the version.
+integer positions. The module attributes tell whether PyICU was found and
+give the version (the name `usort` alone is the function after
+`from usort import usort`):
+
+```python
+import usort as us
+us.HAS_ICU                              # False without PyICU
+us.__version__                          # '2.0.0'
+```
 
 ## Warnings and Troubleshooting
 
@@ -490,7 +497,7 @@ If you use usort in your work, please cite
 > Statistical Software Components S459385, Boston College Department of
 > Economics. https://ideas.repec.org/c/boc/bocode/s459385.html
 
-and the version of the package you used (`usort.__version__`):
+and the version of the package you used (`us.__version__` after `import usort as us`):
 
 pyusort, version 2.0.0: Stable, locale-aware sorting of pandas DataFrames
 [Python package].
