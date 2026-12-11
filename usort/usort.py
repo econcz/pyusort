@@ -50,7 +50,21 @@ def _approx_key(s):
     """Root-collation approximation: letters, then accents, then case."""
     nfd = unicodedata.normalize("NFD", s)
     base = "".join(c for c in nfd if not unicodedata.combining(c))
-    return (base.casefold(), nfd.casefold(), s.swapcase())
+    return (base.casefold(), nfd.casefold(), s.swapcase(), s)  # maß > mass
+
+
+def _approx_rank(u):
+    """Ranks 1, 2, ... of distinct texts u in the order of _approx_key."""
+    ascii_ = np.fromiter((x.isascii() for x in u), bool, len(u))
+    k1 = np.strings.lower(u.astype(str)).astype(object)
+    k2, k3 = k1.copy(), np.strings.swapcase(u.astype(str)).astype(object)
+    for i in np.flatnonzero(~ascii_):           # the rest in pure Python
+        k1[i], k2[i], k3[i], _ = _approx_key(u[i])
+    order = np.lexsort((u.astype(str), k3.astype(str), k2.astype(str),
+                        k1.astype(str)))
+    rank = np.empty(len(u))
+    rank[order] = np.arange(1, len(u) + 1)
+    return rank
 
 
 def _collator(locale, opts):
@@ -157,25 +171,30 @@ def _column(s, fmt, collator, collate, need_text=True):
         text = np.array([None if m else str(v) for v, m in zip(s, miss)],
                         dtype=object)
         return np.where(miss, 0.0, x), miss, text, None, False
-    v = s.to_numpy(dtype=object)
-    miss = np.array([x is None or x is pd.NA or x is pd.NaT or x == "" or
-                     (isinstance(x, float) and np.isnan(x)) for x in v],
-                    dtype=bool)
-    text = np.array([None if m else str(x) for x, m in zip(v, miss)],
-                    dtype=object)
-    uniq = sorted({t for t in text if t is not None})
+    v = pd.Series(s.to_numpy(dtype=object), dtype=object)
+    miss = v.isna().to_numpy(dtype=bool, copy=True)
+    t = v[~miss].map(str).to_numpy(dtype=object)
+    miss[np.flatnonzero(~miss)[t == ""]] = True  # "" is missing
+    t = t[t != ""]
+    text = np.full(n, None, dtype=object)
+    text[~miss] = t
+    codes, uniq = pd.factorize(t)               # keys for unique texts
     if collate is not None:
         keyf = collate
     elif collator is not None:
         keyf = collator.getSortKey
-    else:
-        keyf = _approx_key
-    rank, prev, r = {}, object(), 0
-    for u, ku in sorted(((u, keyf(u)) for u in uniq), key=lambda p: p[1]):
-        if ku != prev:
-            r, prev = r + 1, ku
-        rank[u] = r
-    k = np.array([0.0 if t is None else rank[t] for t in text], dtype=float)
+    else:                                       # vectorized _approx_key
+        k = np.zeros(n)
+        k[~miss] = _approx_rank(np.asarray(uniq, dtype=object))[codes]
+        return k, miss, text, None, True
+    rank, prev, r = np.zeros(len(uniq)), object(), 0
+    keys = [keyf(u) for u in uniq]
+    for i in sorted(range(len(uniq)), key=keys.__getitem__):
+        if keys[i] != prev:
+            r, prev = r + 1, keys[i]
+        rank[i] = r
+    k = np.zeros(n)
+    k[~miss] = rank[codes]
     return k, miss, text, None, True
 
 
@@ -185,6 +204,8 @@ def _match(text, nums, words, mode, ignorecase):
     ser = pd.Series(text, dtype=object)
     low = ser.str.lower() if ignorecase else ser
     for j, w in enumerate(words, 1):
+        if w == "":                         # an empty word matches nothing
+            continue
         if mode == "exact":
             hit = (low == (w.lower() if ignorecase else w)).to_numpy()
             if nums is not None:

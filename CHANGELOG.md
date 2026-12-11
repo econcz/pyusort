@@ -11,3 +11,7 @@
 - Text `by` groups are ordered by code point (byte order), as Stata's `sort`.
 - Numbers are formatted as text only when words are given (faster).
 - A nullable boolean subset (`pd.NA`) selects only the `True` rows.
+- An empty word with `pos`, `rpos` or `regex` matches nothing, as in Stata.
+- `maß` and `mass` no longer tie in the approximation of the root collation.
+- Text keys are about a third faster (unique texts are ranked once, with
+  NumPy).
